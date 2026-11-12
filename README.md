@@ -122,8 +122,10 @@ Télécharger `Organisons_<version>_x64_fr-FR.msi` ou `Organisons_<version>_x64-
 ```bash
 npm install
 npm run tauri dev      # appli en développement
-npm run build:public   # installateurs .msi et .exe à diffuser, dans target/release/bundle
+npm run build:public   # installateurs .msi et .exe à diffuser, dans <dossier de compilation>/release/bundle
 ```
+
+Le dossier de compilation est `target/` par défaut. Sur le poste de développement, il est déplacé hors de `Documents` par `C:\Users\minic\.cargo\config.toml` (`target-dir = "C:/Users/minic/AppData/Local/cargo-target"`), pour que Proton Drive ne sauvegarde pas les 40 Go de fichiers de compilation. `npm run build:public` affiche le chemin exact à la fin.
 
 Au premier lancement, ajoute un dossier de GPX dans **Réglages**.
 

@@ -30,9 +30,18 @@ const build = spawnSync('npx', ['tauri', 'build'], {
 })
 if (build.status !== 0) process.exit(build.status ?? 1)
 
+// Dossier de compilation réel : il peut être déplacé hors du projet (target-dir dans
+// ~/.cargo/config.toml, ou CARGO_TARGET_DIR) ; c'est le cas sur le poste de développement.
+const meta = spawnSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], {
+  cwd: root,
+  encoding: 'utf8',
+  maxBuffer: 64 * 1024 * 1024,
+})
+const targetDir = meta.status === 0 ? JSON.parse(meta.stdout).target_directory : join(root, 'target')
+
 // Les installateurs (.msi, .exe) sont compressés : on ne peut rien y chercher.
 // Ils emballent l'exécutable construit juste avant, c'est donc lui qu'on vérifie.
-const exe = join(root, 'target', 'release', 'organisons.exe')
+const exe = join(targetDir, 'release', 'organisons.exe')
 if (!existsSync(exe)) {
   console.error(`ERREUR : ${exe} introuvable, vérification impossible. Ne pas diffuser.`)
   process.exit(2)
@@ -45,6 +54,6 @@ if (leaked) {
 }
 console.log(
   secrets.length
-    ? `Vérifié : aucun identifiant Hammerhead dans organisons.exe, que les installateurs emballent. Ils peuvent être diffusés (target/release/bundle).`
+    ? `Vérifié : aucun identifiant Hammerhead dans organisons.exe, que les installateurs emballent. Ils peuvent être diffusés (${join(targetDir, 'release', 'bundle')}).`
     : 'Pas de fichier hammerhead.local.env : rien à vérifier, la version est publique par construction.',
 )
