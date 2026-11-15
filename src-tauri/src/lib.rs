@@ -1198,14 +1198,21 @@ async fn backup_auto_now(app: tauri::AppHandle) -> CmdResult<Option<String>> {
 // ---- Agenda Pédalons -------------------------------------------------------
 
 #[tauri::command]
-fn pedalons_status() -> Option<pedalons::AccountInfo> {
+fn pedalons_status() -> pedalons::Status {
     pedalons::status()
 }
 
-/// Connexion à Pédalons : le mot de passe n'est utilisé qu'une fois.
+/// Connexion à Pédalons par le navigateur (OAuth avec PKCE) : Organisons ne voit pas le mot de passe.
 #[tauri::command]
-async fn pedalons_login(email: String, password: String) -> CmdResult<pedalons::AccountInfo> {
-    blocking(move || pedalons::login(&email, &password)).await
+async fn pedalons_connect(app: tauri::AppHandle) -> CmdResult<pedalons::AccountInfo> {
+    use tauri_plugin_opener::OpenerExt;
+    blocking(move || pedalons::connect(|url| app.opener().open_url(url, None::<&str>).map_err(|e| format!("Navigateur : {e}")))).await
+}
+
+/// Abandonne la connexion à Pédalons en cours.
+#[tauri::command]
+fn pedalons_cancel() {
+    pedalons::cancel()
 }
 
 #[tauri::command]
@@ -1297,7 +1304,8 @@ pub fn run() {
             osm_search,
             edit_pois,
             pedalons_status,
-            pedalons_login,
+            pedalons_connect,
+            pedalons_cancel,
             pedalons_logout,
             pedalons_events,
             pedalons_import,

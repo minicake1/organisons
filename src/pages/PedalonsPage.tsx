@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Badge, Button, Checkbox, Group, Loader, Paper, PasswordInput, Progress, ScrollArea, SegmentedControl, Select, Stack, Table, Text, TextInput } from '@mantine/core'
-import { IconDownload, IconLogout, IconRefresh } from '@tabler/icons-react'
+import { Badge, Button, Checkbox, Group, Loader, Paper, Progress, ScrollArea, SegmentedControl, Select, Stack, Table, Text } from '@mantine/core'
+import { IconDownload, IconExternalLink, IconLogout, IconRefresh } from '@tabler/icons-react'
 import { listen } from '@tauri-apps/api/event'
 import { api, type Library, type PedalonsAccount, type PedalonsEvent } from '../api'
 import { int, km1 } from '../labels'
@@ -29,8 +29,6 @@ export default function PedalonsPage({
   onSwitch: () => void
 }) {
   const [account, setAccount] = useState<PedalonsAccount | null | undefined>(undefined)
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
   const [events, setEvents] = useState<PedalonsEvent[] | null>(null)
   const [range, setRange] = useState<'next' | 'past'>('next')
   const [onlyMine, setOnlyMine] = useState(true)
@@ -64,8 +62,10 @@ export default function PedalonsPage({
   useEffect(() => {
     api
       .pedalonsStatus()
-      .then((a) => {
+      .then(({ account: a, notice }) => {
         setAccount(a)
+        // Ancien compte (connexion par mot de passe) : à reconnecter par le navigateur.
+        if (notice) setError(notice)
         if (a && mode === "agenda") load()
       })
       .catch(() => setAccount(null))
@@ -84,20 +84,45 @@ export default function PedalonsPage({
     [events, onlyMine, hideImported],
   )
 
+  // Connexion par le navigateur : Pédalons demande l'accord, puis revient vers Organisons.
   const login = async () => {
     setBusy('login')
     setError(null)
     try {
-      const a = await api.pedalonsLogin(email, password)
-      setPassword('')
+      const a = await api.pedalonsConnect()
       setAccount(a)
       if (mode === "agenda") load()
     } catch (e) {
-      setError(String(e))
+      // Annuler : pas de message d'erreur.
+      if (!String(e).includes('annulée')) setError(String(e))
     } finally {
       setBusy((b) => (b === 'login' ? null : b))
     }
   }
+
+  const cancelLogin = () => {
+    api.pedalonsCancel().catch(() => {})
+  }
+
+  const logout = () => api.pedalonsLogout().then(() => setAccount(null)).catch((e) => setError(String(e)))
+
+  // Bouton de connexion, avec l'attente du retour du navigateur.
+  const connectButton = (label = 'Se connecter avec Pédalons') =>
+    busy === 'login' ? (
+      <Group gap="sm">
+        <Loader size="sm" />
+        <Text size="sm">Autorise Organisons dans ton navigateur, puis reviens ici…</Text>
+        <Button size="xs" variant="default" onClick={cancelLogin}>
+          Annuler
+        </Button>
+      </Group>
+    ) : (
+      <Group>
+        <Button leftSection={<IconExternalLink size={16} />} onClick={login}>
+          {label}
+        </Button>
+      </Group>
+    )
 
   // Parcours ignorés car un parcours très proche est déjà là : détail et « importer quand même ».
   const [skipped, setSkipped] = useState<{ lines: string[]; events: PedalonsEvent[] } | null>(null)
@@ -136,9 +161,12 @@ export default function PedalonsPage({
       <Paper withBorder radius="md" p="md" maw={560}>
         <Stack gap="sm">
           <Text size="sm">L’agenda affiche les sorties et étapes de voyage de tes équipes Pédalons, et importe leurs parcours.</Text>
-          <Group>
-            <Button onClick={onSwitch}>Connecter mon compte Pédalons</Button>
-          </Group>
+          {connectButton()}
+          {error && (
+            <Text size="sm" c="red">
+              {error}
+            </Text>
+          )}
         </Stack>
       </Paper>
     )
@@ -157,14 +185,21 @@ export default function PedalonsPage({
             </Text>
           </Group>
           <Text size="xs" c="dimmed">
-            Seul un jeton de session est gardé, dans le gestionnaire d’identifiants de Windows ; il est renouvelé à chaque utilisation.
+            Organisons ne connaît pas ton mot de passe : seul un jeton d’accès est gardé, dans le gestionnaire d’identifiants de Windows ; il
+            est renouvelé à chaque utilisation. « Déconnecter » efface ce jeton sur ce PC ; tu peux aussi retirer l’accès dans Pédalons, Profil
+            → Appareils et services.
           </Text>
           <Group>
             <Button onClick={onSwitch}>Ouvrir l’agenda</Button>
-            <Button variant="subtle" color="gray" leftSection={<IconLogout size={14} />} onClick={() => api.pedalonsLogout().then(() => setAccount(null))}>
+            <Button variant="subtle" color="gray" leftSection={<IconLogout size={14} />} onClick={logout}>
               Déconnecter
             </Button>
           </Group>
+          {error && (
+            <Text size="sm" c="red">
+              {error}
+            </Text>
+          )}
         </Stack>
       </Paper>
     )
@@ -174,25 +209,11 @@ export default function PedalonsPage({
       <Paper withBorder radius="md" p="md" maw={560}>
         <Stack gap="sm">
           <Text size="sm" c="dimmed">
-            Connecte ton compte Pédalons pour voir l’agenda de tes équipes et importer les parcours des sorties. Le mot de passe ne sert qu’une
-            fois : seul un jeton de session est gardé, dans le gestionnaire d’identifiants de Windows.
+            Connecte ton compte Pédalons pour voir l’agenda de tes équipes et importer les parcours des sorties. La connexion se fait dans ton
+            navigateur, sur le site de Pédalons : Organisons ne voit jamais ton mot de passe. Il apparaîtra sous le nom « Organisons » dans
+            Pédalons, Profil → Appareils et services.
           </Text>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              login()
-            }}
-          >
-            <Stack gap="xs">
-              <TextInput label="Adresse e-mail" autoComplete="username" value={email} onChange={(e) => setEmail(e.currentTarget.value)} />
-              <PasswordInput label="Mot de passe" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.currentTarget.value)} />
-              <Group>
-                <Button type="submit" loading={busy === 'login'} disabled={!email.trim() || !password}>
-                  Se connecter
-                </Button>
-              </Group>
-            </Stack>
-          </form>
+          {connectButton()}
           {error && (
             <Text size="sm" c="red">
               {error}
@@ -208,7 +229,7 @@ export default function PedalonsPage({
         <Text size="sm">
           Connecté : <b>{account.displayName}</b> ({account.email})
         </Text>
-        <Button size="xs" variant="subtle" color="gray" leftSection={<IconLogout size={14} />} onClick={() => api.pedalonsLogout().then(() => setAccount(null))}>
+        <Button size="xs" variant="subtle" color="gray" leftSection={<IconLogout size={14} />} onClick={logout}>
           Déconnecter
         </Button>
       </Group>

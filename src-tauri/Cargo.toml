@@ -28,3 +28,7 @@ serde_json.workspace = true
 ureq = "2"
 base64 = "0.22"
 keyring = { version = "3", features = ["windows-native"] }
+# Pédalons (OAuth 2.0 avec PKCE) : verifier et state au hasard, défi SHA-256.
+# Déjà dans Cargo.lock (dépendances d'autres crates).
+getrandom = "0.2"
+sha2 = "0.10"

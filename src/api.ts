@@ -218,8 +218,10 @@ export const api = {
   setLibraryWriteGpx: (id: number, writeGpx: boolean) => invoke<void>('set_library_write_gpx', { id, writeGpx }),
   setLibraryMode: (id: number, mode: Library['mode']) => invoke<void>('set_library_mode', { id, mode }),
   uiPrefsSync: (ui: Record<string, string>) => invoke<void>('ui_prefs_sync', { ui }),
-  pedalonsStatus: () => invoke<PedalonsAccount | null>('pedalons_status'),
-  pedalonsLogin: (email: string, password: string) => invoke<PedalonsAccount>('pedalons_login', { email, password }),
+  pedalonsStatus: () => invoke<PedalonsStatus>('pedalons_status'),
+  /** Ouvre le navigateur sur Pédalons et attend l’autorisation (5 minutes au plus). */
+  pedalonsConnect: () => invoke<PedalonsAccount>('pedalons_connect'),
+  pedalonsCancel: () => invoke<void>('pedalons_cancel'),
   pedalonsLogout: () => invoke<void>('pedalons_logout'),
   pedalonsEvents: (from: string, to: string) => invoke<PedalonsEvent[]>('pedalons_events', { from, to }),
   pedalonsImport: (libraryId: number, events: PedalonsEvent[], force = false) => invoke<OrganizeReport>('pedalons_import', { libraryId, events, force }),
@@ -475,6 +477,11 @@ export interface AutoBackup {
 export interface PedalonsAccount {
   email: string
   displayName: string
+}
+/** État de la connexion Pédalons ; « notice » : ancien compte (mot de passe) à reconnecter. */
+export interface PedalonsStatus {
+  account: PedalonsAccount | null
+  notice: string | null
 }
 /** Sortie ou étape de voyage de l'agenda Pédalons. */
 export interface PedalonsEvent {

@@ -1,31 +1,51 @@
 //! Agenda Pédalons (https://www.pedalons.fr), par son API (contrat
 //! `contracts/openapi.yaml` du dépôt de Pédalons) :
 //!
-//! - connexion : `POST /api/auth/login` (e-mail, mot de passe) renvoie un jeton
-//!   d'accès ; le jeton de renouvellement arrive dans le cookie `refresh_token`.
-//!   Ensuite `POST /api/auth/refresh` avec l'en-tête `X-Refresh-Token` (comme
-//!   l'appli mobile) renvoie un nouveau jeton d'accès et un nouveau jeton de
-//!   renouvellement, qui remplace l'ancien. Le mot de passe n'est jamais gardé ;
-//!   seul le jeton de renouvellement l'est, dans le gestionnaire d'identifiants ;
+//! - connexion : OAuth 2.0 avec PKCE, par le navigateur. Organisons ne voit jamais
+//!   le mot de passe. Pas d'inscription d'application ni de secret : `client_id`
+//!   est un nom (« Organisons »), affiché sur la page de consentement et dans
+//!   Profil → Appareils et services. Organisons écoute un instant sur
+//!   `http://127.0.0.1:<port libre>/pedalons` (adresse de retour, que Pédalons ne
+//!   vérifie pas), reçoit le code, l'échange (`POST /api/oauth/token`) contre un
+//!   jeton d'accès (15 min) et un jeton de renouvellement (90 jours sans usage),
+//!   qui tourne à chaque renouvellement. Seul ce dernier est gardé, dans le
+//!   gestionnaire d'identifiants ; le jeton d'accès reste en mémoire ;
+//! - compte : `GET /api/users/me` (nom affiché, e-mail) ;
 //! - agenda : `GET /api/calendar/events` (sorties et étapes de voyage des équipes) ;
 //! - parcours : la sortie (`/api/teams/{équipe}/rides/{sortie}`, un parcours par
 //!   groupe) ou le voyage (`/api/teams/{équipe}/trips/{voyage}`, un par étape),
 //!   puis le GPX : `GET /api/device/routes/{équipe}/{parcours}/gpx`.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::http::agent;
 
 const BASE: &str = "https://www.pedalons.fr";
 const SERVICE: &str = "Organisons Pédalons";
+/// Nom de l'application chez Pédalons (page de consentement, Profil → Appareils et services).
+const CLIENT_ID: &str = "Organisons";
+/// Délai laissé pour autoriser l'accès dans le navigateur.
+const WAIT: Duration = Duration::from_secs(5 * 60);
+const RECONNECT: &str = "Pédalons se connecte maintenant par ton navigateur : reconnecte-toi dans Connexions → Pédalons.";
 
+/// Numéro de la tentative de connexion en cours : une nouvelle tentative, ou Annuler,
+/// arrête la précédente (qui attend encore le retour du navigateur).
+static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+/// Compte enregistré. `client_id` n'existait pas avec l'ancienne connexion par mot de
+/// passe : un compte enregistré à l'ancienne ne se lit plus, il faut se reconnecter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Account {
+    client_id: String,
     email: String,
     display_name: String,
     refresh_token: String,
@@ -37,6 +57,14 @@ struct Account {
 pub struct AccountInfo {
     pub email: String,
     pub display_name: String,
+}
+
+/// État de la connexion : le compte, ou un message (ancien compte à reconnecter).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub account: Option<AccountInfo>,
+    pub notice: Option<String>,
 }
 
 /// Une sortie ou une étape de voyage de l'agenda.
@@ -68,18 +96,55 @@ fn entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, "compte").map_err(|e| format!("Gestionnaire d'identifiants : {e}"))
 }
 
-fn load() -> Option<Account> {
-    serde_json::from_str(&entry().ok()?.get_password().ok()?).ok()
+/// Ce que contient le gestionnaire d'identifiants.
+enum Stored {
+    None,
+    /// Compte de l'ancienne connexion par mot de passe (inutilisable).
+    Legacy,
+    Account(Account),
+}
+
+fn stored() -> Stored {
+    let Some(json) = entry().ok().and_then(|e| e.get_password().ok()) else { return Stored::None };
+    match serde_json::from_str::<Account>(&json) {
+        Ok(a) => Stored::Account(a),
+        Err(_) => Stored::Legacy,
+    }
+}
+
+/// Compte utilisable, ou l'explication pour se (re)connecter.
+fn load() -> Result<Account, String> {
+    match stored() {
+        Stored::Account(a) => Ok(a),
+        Stored::Legacy => Err(RECONNECT.into()),
+        Stored::None => Err("Pas connecté à Pédalons : connecte-toi dans Connexions → Pédalons.".into()),
+    }
 }
 
 fn save(a: &Account) -> Result<(), String> {
     entry()?.set_password(&serde_json::to_string(a).map_err(|e| e.to_string())?).map_err(|e| format!("Gestionnaire d'identifiants : {e}"))
 }
 
+fn forget() -> Result<(), String> {
+    if let Ok(mut c) = access_cache().lock() {
+        *c = None;
+    }
+    match entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Gestionnaire d'identifiants : {e}")),
+    }
+}
+
 /// Jeton d'accès en mémoire seulement, avec son heure d'expiration.
 fn access_cache() -> &'static Mutex<Option<(String, Instant)>> {
     static C: Mutex<Option<(String, Instant)>> = Mutex::new(None);
     &C
+}
+
+/// Un seul renouvellement à la fois : le jeton de renouvellement tourne à chaque usage.
+fn refresh_lock() -> &'static Mutex<()> {
+    static L: Mutex<()> = Mutex::new(());
+    &L
 }
 
 fn http_error(e: ureq::Error) -> String {
@@ -103,97 +168,268 @@ fn read_json(resp: ureq::Response) -> Result<serde_json::Value, String> {
     serde_json::from_str(&body).map_err(|e| format!("Réponse de Pédalons inattendue : {e}"))
 }
 
-/// Valeur du cookie `refresh_token` dans les en-têtes `Set-Cookie`.
-fn refresh_cookie(resp: &ureq::Response) -> Option<String> {
-    resp.all("set-cookie").into_iter().find_map(|c| {
-        let first = c.split(';').next()?.trim();
-        let (k, v) = first.split_once('=')?;
-        (k.trim() == "refresh_token" && !v.trim().is_empty()).then(|| v.trim().to_string())
+fn remember_access(token: &str, expires_in: Option<u64>) {
+    // Marge d'une minute avant l'expiration annoncée (15 minutes).
+    let secs = expires_in.unwrap_or(900).saturating_sub(60).max(30);
+    if let Ok(mut c) = access_cache().lock() {
+        *c = Some((token.to_string(), Instant::now() + Duration::from_secs(secs)));
+    }
+}
+
+// ---- OAuth -----------------------------------------------------------------
+
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Chaîne au hasard (octets sûrs du système), en Base64URL.
+fn random(n: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; n];
+    getrandom::getrandom(&mut buf).map_err(|e| format!("Générateur aléatoire du système : {e}"))?;
+    Ok(b64url(&buf))
+}
+
+/// `code_challenge` PKCE (S256) : Base64URL sans remplissage du SHA-256 du verifier.
+fn challenge(verifier: &str) -> String {
+    b64url(&Sha256::digest(verifier.as_bytes()))
+}
+
+fn dec(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() && s.is_char_boundary(i + 3) => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Valeur d'un paramètre de la chaîne de requête.
+fn param(query: &str, key: &str) -> Option<String> {
+    query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| dec(v))
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Réponse d'un `POST /api/oauth/token` réussi.
+struct Tokens {
+    access: String,
+    expires_in: Option<u64>,
+    refresh: Option<String>,
+}
+
+/// Erreur du point d'accès des jetons : `invalid_grant` veut dire « reconnecte-toi ».
+enum TokenError {
+    InvalidGrant,
+    Other(String),
+}
+
+fn token_request(form: &[(&str, &str)]) -> Result<Tokens, TokenError> {
+    let body = form.iter().map(|(k, v)| format!("{k}={}", seg(v))).collect::<Vec<_>>().join("&");
+    let resp = agent()
+        .post(&format!("{BASE}/api/oauth/token"))
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .set("Accept", "application/json")
+        .send_string(&body);
+    let resp = match resp {
+        Ok(r) => r,
+        Err(ureq::Error::Status(400, r)) => {
+            let v: serde_json::Value = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default();
+            let code = v["error"].as_str().unwrap_or("demande refusée");
+            if code == "invalid_grant" {
+                return Err(TokenError::InvalidGrant);
+            }
+            let detail = v["error_description"].as_str().map(|d| format!(" : {d}")).unwrap_or_default();
+            return Err(TokenError::Other(format!("Pédalons a refusé la demande de jeton ({code}{detail}).")));
+        }
+        Err(e) => return Err(TokenError::Other(http_error(e))),
+    };
+    let v = read_json(resp).map_err(TokenError::Other)?;
+    let access = v["access_token"].as_str().ok_or_else(|| TokenError::Other("Réponse de Pédalons sans jeton d'accès.".into()))?;
+    Ok(Tokens {
+        access: access.to_string(),
+        expires_in: v["expires_in"].as_u64(),
+        refresh: v["refresh_token"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
     })
 }
 
-fn remember_access(v: &serde_json::Value) -> Option<String> {
-    let token = v["accessToken"].as_str()?.to_string();
-    // Marge d'une minute avant l'expiration annoncée.
-    let secs = v["expiresIn"].as_u64().unwrap_or(300).saturating_sub(60).max(30);
-    *access_cache().lock().ok()? = Some((token.clone(), Instant::now() + Duration::from_secs(secs)));
-    Some(token)
-}
-
-pub fn status() -> Option<AccountInfo> {
-    load().map(|a| AccountInfo { email: a.email, display_name: a.display_name })
-}
-
-/// Connexion : le mot de passe sert une fois ; seul le jeton de renouvellement est gardé.
-pub fn login(email: &str, password: &str) -> Result<AccountInfo, String> {
-    let email = email.trim();
-    if email.is_empty() || password.is_empty() {
-        return Err("Renseigne l'adresse e-mail et le mot de passe de ton compte Pédalons.".into());
+pub fn status() -> Status {
+    match stored() {
+        Stored::Account(a) => Status { account: Some(AccountInfo { email: a.email, display_name: a.display_name }), notice: None },
+        Stored::Legacy => Status { account: None, notice: Some(RECONNECT.into()) },
+        Stored::None => Status { account: None, notice: None },
     }
-    let body = serde_json::json!({ "email": email, "password": password }).to_string();
-    let resp = agent()
-        .post(&format!("{BASE}/api/auth/login"))
-        .set("Content-Type", "application/json")
-        .send_string(&body)
-        .map_err(|e| match e {
-            // Connexion : un refus, c'est l'adresse ou le mot de passe.
-            ureq::Error::Status(400 | 401, _) => "Pédalons a refusé la connexion : vérifie l'adresse et le mot de passe.".to_string(),
-            e => http_error(e),
-        })?;
-    let cookie = refresh_cookie(&resp);
-    let v = read_json(resp)?;
-    let refresh = v["refreshToken"].as_str().map(str::to_string).or(cookie).ok_or("Pédalons n'a pas renvoyé de jeton de renouvellement.")?;
-    remember_access(&v).ok_or("Réponse de Pédalons sans jeton d'accès.")?;
-    let display_name = v["user"]["displayName"].as_str().unwrap_or(email).to_string();
-    let a = Account { email: email.into(), display_name, refresh_token: refresh };
+}
+
+/// Abandonne la connexion en cours (le serveur local s'arrête).
+pub fn cancel() {
+    ATTEMPT.fetch_add(1, Ordering::SeqCst);
+}
+
+fn reply(stream: &mut TcpStream, status: &str, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// Connexion par le navigateur : ouvre la page d'autorisation de Pédalons (par `open`),
+/// attend le retour sur le serveur local (5 minutes au plus), échange le code et
+/// enregistre le jeton de renouvellement.
+pub fn connect(open: impl FnOnce(&str) -> Result<(), String>) -> Result<AccountInfo, String> {
+    let attempt = ATTEMPT.fetch_add(1, Ordering::SeqCst) + 1;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Serveur local impossible pour le retour de Pédalons : {e}"))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let redirect = format!("http://127.0.0.1:{port}/pedalons");
+    let verifier = random(32)?;
+    let state = random(16)?;
+    let url = format!(
+        "{BASE}/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
+        seg(CLIENT_ID),
+        seg(&redirect),
+        challenge(&verifier),
+        seg(&state)
+    );
+    open(&url)?;
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if ATTEMPT.load(Ordering::SeqCst) != attempt {
+            return Err("Connexion à Pédalons annulée.".into());
+        }
+        if Instant::now() > deadline {
+            return Err("Pas de réponse de Pédalons après 5 minutes : connexion abandonnée. Recommence quand tu veux.".into());
+        }
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(150));
+                continue;
+            }
+            Err(e) => return Err(format!("Serveur local du retour de Pédalons : {e}")),
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+        // Autre requête (icône du site…) ou state inconnu : on attend le bon retour.
+        if path != "/pedalons" || param(query, "state").as_deref() != Some(state.as_str()) {
+            reply(&mut stream, "404 Not Found", "");
+            continue;
+        }
+        let result = match (param(query, "code"), param(query, "error")) {
+            (Some(code), _) => finish(&code, &redirect, &verifier),
+            (None, Some(e)) if e == "access_denied" => Err("tu as refusé l'accès, Organisons n'est pas connecté.".into()),
+            (None, Some(e)) => Err(format!("Pédalons a refusé l'autorisation ({e}).")),
+            (None, None) => Err("retour de Pédalons sans code d'autorisation, recommence la connexion.".into()),
+        };
+        let message = match &result {
+            Ok(_) => "Organisons est connecté à Pédalons, tu peux fermer cet onglet.".to_string(),
+            Err(e) => format!("La connexion à Pédalons n'a pas abouti : {e} Tu peux fermer cet onglet."),
+        };
+        let page = format!(
+            "<!doctype html><html lang=fr><meta charset=utf-8><title>Organisons</title><body style=\"font-family:sans-serif;padding:3em;max-width:40em\"><h2>Organisons</h2><p>{}</p></body></html>",
+            html_escape(&message)
+        );
+        reply(&mut stream, "200 OK", &page);
+        return result.map_err(|e| format!("Connexion à Pédalons : {e}"));
+    }
+}
+
+/// Échange du code, puis lecture du compte et enregistrement.
+fn finish(code: &str, redirect: &str, verifier: &str) -> Result<AccountInfo, String> {
+    let t = token_request(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("client_id", CLIENT_ID),
+        ("redirect_uri", redirect),
+        ("code_verifier", verifier),
+    ])
+    .map_err(|e| match e {
+        TokenError::InvalidGrant => "Pédalons a refusé le code d'autorisation (expiré ou déjà utilisé), recommence la connexion.".to_string(),
+        TokenError::Other(m) => m,
+    })?;
+    let refresh = t.refresh.ok_or("Pédalons n'a pas renvoyé de jeton de renouvellement.")?;
+    let me = agent().get(&format!("{BASE}/api/users/me")).set("Authorization", &format!("Bearer {}", t.access)).call().map_err(http_error)?;
+    let me = read_json(me)?;
+    let email = opt_str(&me["email"]).unwrap_or_default();
+    let display_name = opt_str(&me["displayName"]).unwrap_or_else(|| email.clone());
+    let a = Account { client_id: CLIENT_ID.into(), email, display_name, refresh_token: refresh };
     save(&a)?;
+    remember_access(&t.access, t.expires_in);
     Ok(AccountInfo { email: a.email, display_name: a.display_name })
 }
 
+/// Oublie le jeton local. L'accès peut aussi être retiré dans Pédalons (Profil → Appareils et services).
 pub fn logout() -> Result<(), String> {
-    if let Ok(mut c) = access_cache().lock() {
-        *c = None;
-    }
-    match entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("Gestionnaire d'identifiants : {e}")),
-    }
+    cancel();
+    forget()
+}
+
+fn cached() -> Option<String> {
+    let (t, until) = access_cache().lock().ok()?.clone()?;
+    (Instant::now() < until).then_some(t)
 }
 
 /// Jeton d'accès valide : celui en mémoire, sinon un nouveau par le jeton de renouvellement.
-fn access(force: bool) -> Result<String, String> {
-    if !force {
-        if let Some((t, until)) = access_cache().lock().map_err(|e| e.to_string())?.clone() {
-            if Instant::now() < until {
-                return Ok(t);
-            }
+/// `stale` : jeton refusé par Pédalons (401), à remplacer même s'il n'a pas expiré.
+fn access(stale: Option<&str>) -> Result<String, String> {
+    if stale.is_none() {
+        if let Some(t) = cached() {
+            return Ok(t);
         }
     }
-    let mut a = load().ok_or("Pas connecté à Pédalons : connecte-toi dans Connexions → Pédalons.")?;
-    let resp = agent()
-        .post(&format!("{BASE}/api/auth/refresh"))
-        .set("X-Refresh-Token", &a.refresh_token)
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(401 | 403, _) => "Session Pédalons expirée : reconnecte-toi dans Connexions → Pédalons.".to_string(),
-            e => http_error(e),
-        })?;
-    let cookie = refresh_cookie(&resp);
-    let v = read_json(resp)?;
+    let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    // Un autre appel vient peut-être de renouveler pendant qu'on attendait.
+    if let Some(t) = cached() {
+        if Some(t.as_str()) != stale {
+            return Ok(t);
+        }
+    }
+    let mut a = load()?;
+    let t = match token_request(&[("grant_type", "refresh_token"), ("refresh_token", &a.refresh_token), ("client_id", CLIENT_ID)]) {
+        Ok(t) => t,
+        Err(TokenError::InvalidGrant) => {
+            // Jeton expiré (90 jours sans usage) ou accès retiré dans Pédalons.
+            let _ = forget();
+            return Err("Session Pédalons expirée ou accès retiré : reconnecte-toi dans Connexions → Pédalons.".into());
+        }
+        Err(TokenError::Other(m)) => return Err(m),
+    };
     // Jeton de renouvellement tourné : le nouveau remplace l'ancien (absent pendant le délai de grâce).
-    if let Some(next) = v["refreshToken"].as_str().map(str::to_string).or(cookie) {
+    if let Some(next) = t.refresh {
         a.refresh_token = next;
         save(&a)?;
     }
-    remember_access(&v).ok_or_else(|| "Réponse de Pédalons sans jeton d'accès.".to_string())
+    remember_access(&t.access, t.expires_in);
+    Ok(t.access)
 }
 
 /// GET authentifié ; un refus 401 redemande un jeton d'accès une fois.
 fn get(path: &str) -> Result<ureq::Response, String> {
     let url = format!("{BASE}{path}");
-    match agent().get(&url).set("Authorization", &format!("Bearer {}", access(false)?)).call() {
+    let token = access(None)?;
+    match agent().get(&url).set("Authorization", &format!("Bearer {token}")).call() {
         Err(ureq::Error::Status(401, _)) => {
-            agent().get(&url).set("Authorization", &format!("Bearer {}", access(true)?)).call().map_err(http_error)
+            agent().get(&url).set("Authorization", &format!("Bearer {}", access(Some(&token))?)).call().map_err(http_error)
         }
         r => r.map_err(http_error),
     }
@@ -310,5 +546,25 @@ mod tests {
         assert_eq!(super::seg("2026-11-11T00:00:00Z"), "2026-11-11T00%3A00%3A00Z");
         assert_eq!(super::instant("2026-11-11"), "2026-11-11T00:00:00Z");
         assert_eq!(super::instant("2026-11-11T08:00:00Z"), "2026-11-11T08:00:00Z");
+    }
+
+    #[test]
+    fn pkce_et_retour() {
+        // Exemple de la RFC 7636, annexe B.
+        assert_eq!(super::challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        let v = super::random(32).unwrap();
+        assert_eq!(v.len(), 43);
+        assert_ne!(v, super::random(32).unwrap());
+        assert_eq!(super::param("code=a%2Bb&state=x_y", "code").as_deref(), Some("a+b"));
+        assert_eq!(super::param("error=access_denied&state=s", "error").as_deref(), Some("access_denied"));
+        assert_eq!(super::param("state=s", "code"), None);
+        assert_eq!(super::html_escape("<a & b>"), "&lt;a &amp; b&gt;");
+    }
+
+    #[test]
+    fn ancien_compte_illisible() {
+        // Compte de l'ancienne connexion par mot de passe : plus lu, il faut se reconnecter.
+        let old = r#"{"email":"x","display_name":"y","refresh_token":"z"}"#;
+        assert!(serde_json::from_str::<super::Account>(old).is_err());
     }
 }
