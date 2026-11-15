@@ -26,7 +26,7 @@ serde_json.workspace = true
 # Komoot (API interne, non officielle) : requêtes HTTP et jeton rangé dans le
 # gestionnaire d'identifiants de Windows.
 ureq = "2"
-base64 = "0.22"
+base64 = "0.23"
 keyring = { version = "3", features = ["windows-native"] }
 # Pédalons (OAuth 2.0 avec PKCE) : verifier et state au hasard, défi SHA-256.
 # Déjà dans Cargo.lock (dépendances d'autres crates).
